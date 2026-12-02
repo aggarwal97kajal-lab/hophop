@@ -1,0 +1,66 @@
+name: setup
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: setup
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip the uploaded code
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then
+            mkdir -p /tmp/x && unzip -q -o "${zips[0]}" -d /tmp/x
+            src=/tmp/x; [ -d /tmp/x/hophop ] && src=/tmp/x/hophop
+            rm -rf "$src/.github/workflows"
+            cp -a "$src"/. .
+            git rm -q "${zips[@]}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Add HopHop code from zip"
+            git push
+          fi
+          test -d app || { echo "app folder nahi mila - pehle zip upload karo"; exit 1; }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+      - name: Build HopHop.apk
+        working-directory: app
+        run: |
+          flutter create --org com.hophop --project-name hophop --platforms android --no-pub .
+          bash tool/configure_android.sh
+          flutter pub get
+          flutter build apk --release --dart-define=API_BASE="$(cat api_base.txt)"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" sign --ks signing/hophop-pilot.jks --ks-key-alias hophop \
+            --ks-pass "pass:$(cat signing/password.txt)" --key-pass "pass:$(cat signing/password.txt)" \
+            --out HopHop.apk build/app/outputs/flutter-apk/app-release.apk
+          (cd android && ./gradlew --stop) || true
+          pkill -f KotlinCompileDaemon || true
+      - name: Build HopHop-Admin.apk
+        working-directory: app
+        run: |
+          bash tool/make_admin.sh
+          flutter build apk --release --dart-define=APP=admin --dart-define=API_BASE="$(cat api_base.txt)"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" sign --ks signing/hophop-pilot.jks --ks-key-alias hophop \
+            --ks-pass "pass:$(cat signing/password.txt)" --key-pass "pass:$(cat signing/password.txt)" \
+            --out HopHop-Admin.apk build/app/outputs/flutter-apk/app-release.apk
+      - name: Publish APKs
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "app-build-${{ github.run_number }}" HopHop.apk HopHop-Admin.apk \
+            --title "HopHop app · build ${{ github.run_number }}" \
+            --notes "HopHop.apk: sabke liye. HopHop-Admin.apk: sirf admin ke liye." --latest
